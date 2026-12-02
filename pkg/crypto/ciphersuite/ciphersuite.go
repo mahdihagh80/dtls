@@ -41,9 +41,45 @@ type aead struct {
 	remoteWriteIV []byte
 	nonceLength   int
 	tagLength     int
+}
 
-	// buffer pool for (fixed-size) nonces.
-	nonceBufferPool sync.Pool
+// aeadNonceLength is the nonce length of every AEAD cipher suite in DTLS 1.2
+// (AES-GCM, AES-CCM and ChaCha20-Poly1305).
+const aeadNonceLength = 12
+
+// nonceBufferPool holds nonce buffers for all connections.
+//
+// It is a single package-level pool on purpose. A sync.Pool that is a field of
+// a per-connection object adds one pool per connection to the runtime's global
+// pool list. Every GC empties all pools, and the first Get after that on each
+// pool goes through sync.Pool.pinSlow, which takes a process-wide mutex,
+// calls runtime.GOMAXPROCS (the scheduler lock) and allocates a per-P array.
+// With thousands of connections this makes every connection's read loop queue
+// on that mutex after each GC, and it lengthens the GC's stop-the-world phase,
+// which walks all pools.
+var nonceBufferPool = sync.Pool{ //nolint:gochecknoglobals
+	New: func() any {
+		b := make([]byte, aeadNonceLength)
+
+		return &b
+	},
+}
+
+// getNonceBuffer returns a buffer of length n from nonceBufferPool.
+// Return it with putNonceBuffer.
+func getNonceBuffer(n int) *[]byte {
+	noncePtr := nonceBufferPool.Get().(*[]byte) // nolint:forcetypeassert
+	if cap(*noncePtr) < n {
+		b := make([]byte, n)
+		noncePtr = &b
+	}
+	*noncePtr = (*noncePtr)[:n]
+
+	return noncePtr
+}
+
+func putNonceBuffer(noncePtr *[]byte) {
+	nonceBufferPool.Put(noncePtr)
 }
 
 // newAEAD creates a generic DTLS AEAD-based Cipher.
@@ -62,12 +98,6 @@ func newAEAD(
 		remoteWriteIV: remoteWriteIV,
 		nonceLength:   nonceLength,
 		tagLength:     tagLength,
-		nonceBufferPool: sync.Pool{
-			New: func() any {
-				b := make([]byte, nonceLength)
-				return &b // nolint:nlreturn
-			},
-		},
 	}
 }
 
@@ -77,7 +107,7 @@ func (a *aead) encrypt(pkt *recordlayer.RecordLayer, raw []byte) ([]byte, error)
 	raw = raw[:pkt.Header.Size()]
 
 	// Get nonce buffer from pool
-	noncePtr := a.nonceBufferPool.Get().(*[]byte) // nolint:forcetypeassert
+	noncePtr := getNonceBuffer(a.nonceLength)
 	nonce := *noncePtr
 
 	copy(nonce, a.localWriteIV[:4])
@@ -103,7 +133,7 @@ func (a *aead) encrypt(pkt *recordlayer.RecordLayer, raw []byte) ([]byte, error)
 	binary.BigEndian.PutUint16(r[pkt.Header.Size()-2:], uint16(len(r)-pkt.Header.Size())) //nolint:gosec //G115
 
 	// Return nonce buffer to pool
-	a.nonceBufferPool.Put(noncePtr)
+	putNonceBuffer(noncePtr)
 
 	return r, nil
 }
@@ -122,7 +152,7 @@ func (a *aead) decrypt(header recordlayer.Header, in []byte) ([]byte, error) {
 	}
 
 	// Get nonce buffer from pool
-	noncePtr := a.nonceBufferPool.Get().(*[]byte) // nolint:forcetypeassert
+	noncePtr := getNonceBuffer(a.nonceLength)
 	nonce := *noncePtr
 
 	copy(nonce[:4], a.remoteWriteIV[:4])
@@ -138,13 +168,13 @@ func (a *aead) decrypt(header recordlayer.Header, in []byte) ([]byte, error) {
 	out, err = a.remoteAEAD.Open(out[:0], nonce, out, additionalData)
 	if err != nil {
 		// Return nonce buffer to pool
-		a.nonceBufferPool.Put(noncePtr)
+		putNonceBuffer(noncePtr)
 
 		return nil, fmt.Errorf("%w: %v", errDecryptPacket, err) //nolint:errorlint
 	}
 
 	// Return nonce buffer to pool
-	a.nonceBufferPool.Put(noncePtr)
+	putNonceBuffer(noncePtr)
 
 	return append(in[:header.Size()], out...), nil
 }
